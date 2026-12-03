@@ -1,0 +1,7 @@
+streamlit
+yfinance>=0.2.60
+pandas
+plotly
+requests
+lxml
+vaderSentiment
