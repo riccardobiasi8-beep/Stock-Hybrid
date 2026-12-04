@@ -4,6 +4,7 @@ Ripreso da Stock Viewer, adattato alla strategia Ibrida (servono ~6 anni di prez
 """
 from __future__ import annotations
 
+import concurrent.futures as cf
 import random
 import time
 
@@ -15,6 +16,7 @@ from data_sources import enrich_info, fundamentals_from_statements
 from hybrid import HISTORY_YEARS, analyze
 from layers import (canonical_sector, guess_currency, index_candidates_for, looks_like_fund, region_for,
                     sector_benchmark)
+from value import statements_frame
 from universes import EXCHANGES, fetch_universe_full, indices_for_ticker
 
 KEY_FIELDS = ("trailingPE", "forwardPE", "enterpriseToEbitda", "profitMargins", "returnOnEquity", "freeCashflow")
@@ -283,3 +285,24 @@ def get_fmp_key() -> str:
         return st.secrets.get("FMP_API_KEY", "")
     except Exception:
         return ""
+
+
+def fetch_statements(ticker: str):
+    """Bilanci annuali (circa 4 anni) per il test del filtro value. None se non disponibili."""
+    try:
+        t = yf.Ticker(ticker)
+        return statements_frame(t.income_stmt, t.balance_sheet, t.cashflow)
+    except Exception as e:
+        print(f"[Hybrid] bilanci {ticker}: {str(e)[:80]}")
+        return None
+
+
+def bulk_statements(tickers, on_progress=None, workers: int = 4) -> dict:
+    out = {}
+    with cf.ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = {pool.submit(fetch_statements, t): t for t in tickers}
+        for k, f in enumerate(cf.as_completed(futs), start=1):
+            out[futs[f]] = f.result()
+            if on_progress:
+                on_progress(k, len(tickers))
+    return out

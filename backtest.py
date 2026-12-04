@@ -15,6 +15,8 @@ import itertools
 
 import pandas as pd
 
+from layers import guess_currency
+from value import metrics_at, value_check
 from hybrid import (DEFAULT_PARAMS, RANGE_MIN_PERIODS, YEAR, _naive_index, indicator_frame,
                     net_of_tax, regime_at, signal_at, simulate)
 
@@ -36,9 +38,11 @@ def _index_return(states, fill_date, exit_date):
 
 
 def run_backtest(histories: dict, market_of: dict, market_states: dict, years: float = 3,
-                 step_days: int = 10, variants: dict | None = None, on_progress=None) -> dict:
+                 step_days: int = 10, variants: dict | None = None, on_progress=None,
+                 fundamentals: dict | None = None, sectors: dict | None = None) -> dict:
     """
-    variants: {nome: parametri} (vuoto = solo le regole attuali).
+    variants: {nome: parametri} (vuoto = solo le regole attuali). Un parametro «value_rule» applica anche
+    il filtro value con i bilanci già pubblicati in quella data (fundamentals: {ticker: statements_frame}).
     Restituisce {nome: DataFrame delle operazioni}. Un titolo non apre una nuova operazione
     finché la precedente è aperta. Le operazioni aperte restano «in corso», valutate all'ultimo prezzo.
     """
@@ -66,6 +70,15 @@ def run_backtest(histories: dict, market_of: dict, market_states: dict, years: f
                     sig = signal_at(ticker, frame, i, regime_at(states, frame.index[i]), params)
                     if not sig or sig["stage"] != "segnale":
                         continue
+                    rule = params.get("value_rule", "nessuno")
+                    vm = None
+                    if rule != "nessuno":
+                        price = sig["price"]
+                        major = price / 100 if guess_currency(ticker) == "GBp" else price
+                        vm = metrics_at((fundamentals or {}).get(ticker), frame.index[i], price, major,
+                                        (sectors or {}).get(ticker))
+                        if not value_check(vm, rule)[0]:
+                            continue
                     res = simulate(frame, i, sig["plan"])
                 except Exception as e:          # un dato anomalo non deve fermare la simulazione
                     print(f"[Backtest] {ticker} {frame.index[i].date()}: {type(e).__name__}: {str(e)[:80]}")
@@ -78,6 +91,7 @@ def run_backtest(histories: dict, market_of: dict, market_states: dict, years: f
                     "ticker": ticker, "signal_date": frame.index[i],
                     **{c: v for c, v in res.items() if c not in ("filled", "exit_index")},
                     "risk_pct": sig["plan"]["risk_pct"], "range_pos": sig["range_pos"],
+                    "pe": (vm or {}).get("pe"), "graham_margin": (vm or {}).get("graham_margin"),
                     "index_pct": bench, "excess_pct": (res["gross_pct"] - bench) if bench is not None else None,
                 })
     return {name: pd.DataFrame(rows) for name, rows in out.items()}
@@ -182,3 +196,52 @@ def verdict(report: dict) -> tuple[str, str]:
         return (lead + f" Nella verifica batte l'indice di {b['extra_annuo']:+.1f} punti l'anno: vantaggio piccolo, "
                 "potrebbe essere in parte fortuna."), "orange"
     return lead + f" Nella verifica batte l'indice di {b['extra_annuo']:+.1f} punti l'anno.", "green"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TEST DEL FILTRO VALUE
+# ══════════════════════════════════════════════════════════════════════════════
+VALUE_VARIANTS = {
+    "Senza filtro value": {},
+    "Non caro": {"value_rule": "non_caro"},
+    "Non caro + Graham": {"value_rule": "graham"},
+}
+
+
+def value_report(results: dict) -> dict:
+    """Statistiche di ogni variante su tutto il periodo e sulle due metà."""
+    frames = [t for t in results.values() if not t.empty]
+    if not frames:
+        return {"rows": [], "split": None}
+    dates = pd.concat([t["signal_date"] for t in frames], ignore_index=True)
+    split = dates.min() + (dates.max() - dates.min()) / 2
+    rows = []
+    for name, t in results.items():
+        a = t[t["signal_date"] < split] if not t.empty else t
+        b = t[t["signal_date"] >= split] if not t.empty else t
+        rows.append({"name": name, "all": stats(t), "a": stats(a), "b": stats(b)})
+    return {"rows": rows, "split": split}
+
+
+def value_verdict(report: dict) -> tuple[str, str]:
+    rows = {r["name"]: r for r in report["rows"]}
+    base = rows.get("Senza filtro value")
+    if not base or base["all"].get("n", 0) < MIN_TRADES:
+        return "Troppo poche operazioni per giudicare il filtro value: prova con più mercati.", "orange"
+    texts, helps = [], []
+    for name in ("Non caro", "Non caro + Graham"):
+        r = rows.get(name)
+        if not r or r["all"].get("n", 0) < MIN_TRADES:
+            texts.append(f"«{name}»: meno di {MIN_TRADES} operazioni, non giudicabile.")
+            continue
+        both = all(r[h].get("extra_annuo") is not None and base[h].get("extra_annuo") is not None
+                   and r[h]["extra_annuo"] > base[h]["extra_annuo"] for h in ("a", "b"))
+        diff = r["all"]["extra_annuo"] - base["all"]["extra_annuo"]
+        if both:
+            helps.append(name)
+            texts.append(f"«{name}» migliora la strategia in entrambe le metà ({diff:+.1f} punti l'anno sul periodo).")
+        else:
+            texts.append(f"«{name}» non migliora in modo stabile ({diff:+.1f} punti l'anno sul periodo, "
+                         "ma non in entrambe le metà).")
+    tone = "green" if helps else "orange"
+    return " ".join(texts), tone

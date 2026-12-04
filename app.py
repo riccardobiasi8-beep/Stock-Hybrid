@@ -10,12 +10,14 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from backtest import GRID, MIN_TRADES, grid_variants, run_backtest, stats, tuning_report, verdict
-from data import (bulk_history, cached_analysis, analyze_with_history, error_result, get_fmp_key,
+from backtest import (GRID, MIN_TRADES, VALUE_VARIANTS, grid_variants, run_backtest, stats, tuning_report,
+                      value_report, value_verdict, verdict)
+from data import (bulk_statements, bulk_history, cached_analysis, analyze_with_history, error_result, get_fmp_key,
                   load_markets, resolved_index, search_companies)
 from hybrid import (CHECK_LABELS, DEFAULT_PARAMS, HISTORY_YEARS, VERDICTS, indicator_frame, position_size,
                     regime_at, regime_frame, signal_at, sort_key)
-from layers import index_candidates_for
+from layers import YAHOO_SECTOR_NAME, canonical_sector, index_candidates_for
+from value import DEFAULT_VALUE_RULE, EARNINGS_DROP_MAX, MIN_VALUE_SCORE, VALUE_RULES
 from ui import (BLUE, GREEN, LABEL, LABEL2, ORANGE, RED, SEPARATOR, apply_style, badge, esc, footnote,
                 html_table, large_title, list_rows, section, tiles)
 from universes import EUROPE_EXCHANGES, US_UNIVERSES
@@ -108,6 +110,22 @@ def render_result(r: dict):
         list_rows(rows)
         footnote(f"Base nel {sig['range_pos'] * 100:.0f}% del range a 5 anni ({money(sig['low_5y'])} – "
                  f"{money(sig['high_5y'])}); soglia {DEFAULT_PARAMS['max_range_pos'] * 100:.0f}%. RSI {sig['rsi']:.0f}.")
+    v = r.get("value")
+    if v:
+        section("Prezzo giusto (filtro value)", f"Regola in uso: {VALUE_RULES[v['rule']].lower()}")
+        def n(x, dec=1, suf=""):
+            return "n.d." if x is None else f"{x:,.{dec}f}{suf}"
+        graham_sub = ("prezzo sotto di " if (v.get("graham_margin") or 0) >= 0 else "prezzo sopra di ") + \
+            n(abs(v["graham_margin"]), 0, "%") if v.get("graham_margin") is not None else "non calcolabile"
+        tiles([
+            ("P/E", n(v.get("pe")), f"settore {v.get('pe_ref') or 'n.d.'}", LABEL),
+            ("Prezzo/patrimonio", n(v.get("pb"), 2), f"settore {v.get('pb_ref')}" if v.get("pb_ref") else "", LABEL),
+            ("Rendimento free cash flow", n(v.get("fcf_yield"), 1, "%"), "cassa generata ÷ capitalizzazione", LABEL),
+            ("Punteggio valutazione", n(v.get("value_score"), 0), f"sotto {MIN_VALUE_SCORE} = caro", GREEN if v["ok"] else RED),
+            ("Numero di Graham", money(v.get("graham"), cur), graham_sub, LABEL),
+            ("Crescita utili", n((v.get("earnings_growth") or 0) * 100 if v.get("earnings_growth") is not None else None, 0, "%"),
+             f"sotto {EARNINGS_DROP_MAX * 100:.0f}% = in crollo", LABEL),
+        ])
     if r.get("exclusions"):
         section("Perché è scartato")
         list_rows([(x, "", RED) for x in r["exclusions"]])
@@ -222,6 +240,63 @@ elif view == "Analizza":
                 footnote("Nessun titolo trovato. Prova con il nome dell'azienda o il ticker completo, es. AAPL o ENI.MI.")
 
 elif view == "Backtest":
+    bt_kind = segmented("Cosa verificare", ["Soglie della strategia", "Filtro value"], "Soglie della strategia", "bt_kind")
+if view == "Backtest" and bt_kind == "Filtro value":
+    with st.container(border=True):
+        footnote("Confronta la strategia senza filtro value, con il filtro «non caro» e con «non caro + Graham». "
+                 "I fondamentali del passato si ricostruiscono dai bilanci annuali di Yahoo (circa 4 anni), "
+                 "usando solo quelli già pubblicati in ogni data: per questo il test copre gli ultimi 3 anni.")
+        eu, us, approx = market_picker("vbt", [], ["S&P 500 (USA)"])
+        footnote(f"Circa {approx} titoli · servono i bilanci di ogni titolo, può richiedere 10–20 minuti")
+        go_v = st.button("Verifica il filtro value", type="primary", width="stretch", disabled=not (eu or us))
+    if go_v:
+        start = (pd.Timestamp.today() - pd.DateOffset(years=3 + HISTORY_YEARS)).strftime("%Y-%m-%d")
+        tickers, raw_sectors, failed = load_markets(eu, us)
+        if failed:
+            st.warning("Elenco non disponibile per: " + ", ".join(failed))
+        progress = st.progress(0.0, text=f"Scarico lo storico di {len(tickers)} titoli…")
+        hists = bulk_history(tickers, start=start, on_progress=lambda d, t: progress.progress(d / t * 0.3, text=f"Prezzi di {d} di {t} titoli"))
+        hists = {t: h for t, h in hists.items() if h is not None and not h.empty}
+        funds = bulk_statements(list(hists), on_progress=lambda k, n: progress.progress(
+            0.3 + 0.4 * k / n, text=f"Bilanci di {k} di {n} titoli"))
+        hists = {t: h for t, h in hists.items() if funds.get(t) is not None}      # stesso universo per tutte
+        sectors = {t: YAHOO_SECTOR_NAME.get(canonical_sector(raw_sectors.get(t))) for t in hists}
+        cands = sorted({c for t in hists for c in index_candidates_for(t)})
+        index_hists = bulk_history(cands, start=start)
+        market_of = {}
+        for t in hists:
+            for c in index_candidates_for(t):
+                h = index_hists.get(c)
+                if h is not None and not h.empty and h["Close"].dropna().shape[0] >= 221:
+                    market_of[t] = c
+                    break
+        states = {c: regime_frame(index_hists[c]) for c in set(market_of.values())}
+        res = run_backtest(hists, market_of, states, years=3, step_days=10, variants=VALUE_VARIANTS,
+                           fundamentals=funds, sectors=sectors,
+                           on_progress=lambda k, n: progress.progress(0.7 + 0.3 * k / n, text=f"Simulo: {k} di {n} titoli"))
+        progress.empty()
+        st.session_state["vbt"] = {"report": value_report(res), "n": len(hists), "results": res}
+    vbt = st.session_state.get("vbt")
+    if vbt and vbt["report"]["rows"]:
+        rep = vbt["report"]
+        split = pd.Timestamp(rep["split"]).strftime("%m/%Y")
+        section("Il filtro value aiuta?", f"{vbt['n']} titoli con bilanci · 3 anni · metà periodo {split}")
+        text, tone = value_verdict(rep)
+        st.markdown(f"<div class='ios-callout' style='border-left-color:{ {'green': GREEN, 'orange': ORANGE, 'red': RED}[tone] }'>"
+                    f"{esc(text)}</div>", unsafe_allow_html=True)
+        html_table(pd.DataFrame([{
+            "Versione": r["name"], "Operazioni": r["all"].get("n", 0), "In guadagno": r["all"].get("win"),
+            "Media": r["all"].get("media_lorda"), "Extra all'anno": r["all"].get("extra_annuo"),
+            "Prima metà": r["a"].get("extra_annuo"), "Seconda metà": r["b"].get("extra_annuo"),
+        } for r in rep["rows"]]), formats={"Operazioni": lambda v: f"{v:.0f}", "In guadagno": lambda v: f"{v:.0f}%",
+                                          "Media": lambda v: f"{v:+.1f}%", "Extra all'anno": lambda v: f"{v:+.1f}",
+                                          "Prima metà": lambda v: f"{v:+.1f}", "Seconda metà": lambda v: f"{v:+.1f}"},
+            colors={k: (lambda v: GREEN if v > 0 else RED) for k in ("Media", "Extra all'anno", "Prima metà", "Seconda metà")})
+        footnote(f"Regola in uso nella ricerca: {VALUE_RULES[DEFAULT_VALUE_RULE].lower()}. Si cambia in value.py "
+                 "(DEFAULT_VALUE_RULE) se il test mostra che un'altra versione migliora in entrambe le metà. "
+                 "Limiti: solo 3 anni; i bilanci di alcune società sono in una valuta diversa da quella di quotazione "
+                 "(es. alcune inglesi in dollari) e per loro i rapporti possono essere imprecisi; elenchi dei titoli di oggi.")
+if view == "Backtest" and bt_kind == "Soglie della strategia":
     with st.container(border=True):
         footnote("Rigioca la strategia sul passato con i soli dati disponibili in ogni data e la confronta con l'indice "
                  f"negli stessi giorni. Prova {len(grid_variants())} versioni delle soglie: la migliore si sceglie sulla "
@@ -328,11 +403,13 @@ elif view == "Backtest":
                      "Gli elenchi dei titoli sono quelli di oggi, quindi mancano le società fallite o uscite dagli indici: "
                      "per una strategia che compra vicino ai minimi il risultato è un po' ottimistico.")
 
-else:  # Regole
+if view == "Regole":
     p = DEFAULT_PARAMS
     section("La strategia in breve", "Le stesse regole valgono per la ricerca e per il backtest")
     list_rows([
         ("1. Azienda solida", "In utile, con free cash flow positivo e debito/patrimonio sotto 2. Niente fondi.", None),
+        ("1b. Prezzo giusto", f"{VALUE_RULES[DEFAULT_VALUE_RULE]}: P/E, prezzo/patrimonio e free cash flow non cari "
+         "rispetto al settore; utili non scesi più del 25% in un anno. Numero di Graham mostrato nella scheda.", None),
         ("2. Prezzo vicino ai minimi", f"La base delle ultime {40} sedute sta nel {p['max_range_pos'] * 100:.0f}% più basso "
          "del range degli ultimi 5 anni.", None),
         ("3. Ripartenza confermata", f"Negli ultimi {p['breakout_days']} giorni il prezzo ha chiuso sopra il massimo della "

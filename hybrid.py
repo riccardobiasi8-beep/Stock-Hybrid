@@ -20,6 +20,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from value import DEFAULT_VALUE_RULE, VALUE_RULES, metrics_at, metrics_from_info, value_check
 from layers import (FX_TO_EUR_APPROX, MIN_LIQUIDITY_EUR, TAX_RATE, _f, earnings_warning,
                     fundamentals_layer, guess_currency, looks_like_fund, FUND_REASON,
                     sector_layer, sentiment_layer, INDEX_NAMES, YAHOO_SECTOR_NAME)
@@ -274,7 +275,8 @@ def analyze(ticker: str, info: dict, hist: pd.DataFrame, index_hist, index_symbo
     result = {"ticker": ticker, "name": info.get("longName") or info.get("shortName") or ticker,
               "currency": info.get("currency") or guess_currency(ticker), "price": None,
               "verdict": "scartato", "verdict_label": VERDICTS["scartato"], "signal": None,
-              "plan": None, "exclusions": [], "warnings": [], "quality": None, "details": {}}
+              "plan": None, "exclusions": [], "warnings": [], "quality": None, "value": None,
+              "details": {}}
 
     frame = indicator_frame(hist)
     if frame is None:
@@ -296,6 +298,12 @@ def analyze(ticker: str, info: dict, hist: pd.DataFrame, index_hist, index_symbo
     quality_exclusions = [e for e in fund["exclusions"] if not e.startswith("Valutazione cara")]
     result["exclusions"] += quality_exclusions
     result["quality"] = fund
+
+    # 1b) Prezzo giusto (filtro value): stessa funzione del backtest
+    vm = metrics_from_info(info, sig["price"])
+    value_ok, value_reasons = value_check(vm, DEFAULT_VALUE_RULE)
+    result["exclusions"] += value_reasons
+    result["value"] = {**vm, "ok": value_ok, "rule": DEFAULT_VALUE_RULE}
 
     # 2–4) Regole tecniche
     for key, ok in sig["checks"].items():
